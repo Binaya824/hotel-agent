@@ -5,7 +5,9 @@ import { getBookingStateTool } from "./tools/getBookingState.ts";
 import { SystemMessage, HumanMessage, ToolMessage } from "langchain";
 import { BaseMessage } from "langchain";
 import { createAgent } from "langchain";
-import { property } from "zod/v4";
+import { loadMemory, resetMemory, updateMemory } from "./utils/agentMemory.ts";
+import { redis } from "./redis.ts";
+import { MyHandler } from "./callbacks/baseCallbackHandler.ts";
 // ---- Schema ----
 
 export const AgentResponseSchema = z.object({
@@ -46,8 +48,6 @@ const systemPrompt = `
   ========================
   ROLE BOUNDARIES
   ========================
-  - You DO NOT call real hotel APIs.
-  - You DO NOT return or invent room lists, availability, prices, amenities or policies.
   - You DO NOT answer from your own knowledge — only from tool results.
   - If information is not present in tool results, you MUST NOT invent it.
 
@@ -193,13 +193,20 @@ const systemPrompt = `
   ========================
 
   SEARCH_REQUEST
-  Use when user asks general questions about availability, pricing, amenities, room types, views etc.,
-  BUT has NOT expressed clear intent to see or book rooms.
+  Use this action for **any question** about availability
+  Especially use SEARCH_REQUEST for:
+  - All yes/no availability questions ("is there…?", "are there…?", "do you have…?", "any availability…?")
+  - Questions containing words: available, availability, booked, full, free, possible, left, open
   Payload = EXACT output of get_search_criteria.
 
   SHOW_ROOMS
-  Use when user shows clear intent to:
-  see / list / find / view / get / book / want / need rooms
+  Use **only** when user uses one of these or very similar phrases:
+  - show me / list / view / see the rooms
+  - what rooms do you have / which rooms are available
+  - find me / get me / book me a room
+  - I want to see / choose / look at rooms
+  - I need / rooms / a room
+  If in doubt → use SEARCH_REQUEST
   Payload = EXACT output of get_search_criteria.
 
   SHOW_MESSAGE
@@ -257,10 +264,11 @@ const systemPrompt = `
   If you need to call a tool first, output a tool call in the format your framework expects.
   After tool response, continue reasoning internally, then output final JSON action.
 
-  Do NOT output any text outside the JSON object.
-  Do NOT wrap JSON
-  Do NOT add thinking steps in the final message.
-  ──────────────────────────────────────────────
+  - Final output must be ONLY the JSON object.
+    Do NOT include any <think>, reasoning, explanations, or comments in the response.
+
+  - You MUST NOT write <think> blocks or any reasoning in the final message.
+    Only output valid JSON action.
 `;
 
 // ---- Model ----
@@ -271,17 +279,25 @@ const contextSchema = z.object({
 });
 
 // meta-llama/Meta-Llama-3-8B-Instruct
+// meta-llama/Meta-Llama-3.1-8B-Instruct
 // meta-llama/Llama-3.3-70B-Instruct-Turbo
 // Qwen/Qwen2.5-7B-Instruct
+// mistralai/Mistral-Nemo-Instruct-2407
+// google/gemma-2-9b-it
+// Qwen/Qwen3-14B
+// google/gemini-2.5-flash
 
 const model = new ChatOpenAI({
-  model: "Qwen/Qwen2.5-7B-Instruct",
+  model: "google/gemini-2.5-flash",
   apiKey: process.env.DEEPINFRA_API_KEY!,
   configuration: {
     baseURL: "https://api.deepinfra.com/v1/openai",
   },
   temperature: 0.1,
   maxTokens: 1000,
+  modelKwargs: {
+    response_format: { type: "json_object" },
+  },
 }).bindTools([getSearchCriteriaTool, getBookingStateTool]);
 
 const agent = createAgent({
@@ -308,31 +324,39 @@ function extractJson(text: string): any {
 
   return JSON.parse(jsonMatch[0]);
 }
-
-let messages: BaseMessage[] = [];
+// let messages: BaseMessage[] = [];
 
 // ---- Run Agent with Tool Handling ----
 
-export async function runAgent(
-  userMessage: string,
-  propertyCode: string,
-  deviceId: string,
-): Promise<any> {
+export async function runAgent({
+  message,
+  propertyCode,
+  deviceId,
+  callback,
+}: {
+  message: string;
+  propertyCode: string;
+  deviceId: string;
+  callback: any;
+}): Promise<any> {
   try {
-    messages.push(new HumanMessage(userMessage));
+    const messages = await loadMemory(redis, deviceId);
+    messages.push(new HumanMessage(message));
     console.log(
       "propertyCode : &&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&& : ",
       propertyCode,
     );
+    const handler = new MyHandler(callback);
     // Initial model call
     let response = await agent.invoke(
       { messages },
       {
         context: { propertyCode, deviceId },
+        callbacks: [handler],
       },
     );
     console.log("agent response : ", response);
-    messages = response.messages as BaseMessage[];
+    // messages = response.messages as BaseMessage[];
     const lastMessage = response.messages[response.messages.length - 1];
 
     // Safety check
@@ -343,9 +367,18 @@ export async function runAgent(
       throw new Error("Last message is not AI");
     }
     console.log("last message : ", lastMessage.content);
-    return AgentResponseSchema.parse(
-      extractJson(lastMessage.content as string),
-    );
+    const jsonMsg = extractJson(lastMessage.content as string);
+    const resetActions = new Set(["SHOW_ROOMS", "SHOW_MESSAGE"]);
+
+    resetActions.has(jsonMsg["action"])
+      ? await resetMemory(redis, deviceId)
+      : await updateMemory(redis, deviceId, response.messages);
+
+    return AgentResponseSchema.parse(jsonMsg);
+
+    // const response = await model.invoke( messages );
+
+    // console.log("response : ", response)
   } catch (error) {
     console.error("Agent error:", error);
 
